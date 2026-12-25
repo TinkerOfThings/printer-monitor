@@ -42,7 +42,10 @@ for `amd64`; add your architecture in `config.yaml` if it is different.
   `http://` address only when Home Assistant runs on the same machine; otherwise use `https://`.
 - `/api/keepdry` never asks for the password, because the Fluidd card uses it. Anyone on
   your network can turn keep-dry on or off.
-- The H3C's certificate is not checked.
+- The H3C access code is only sent to a printer whose certificate comes from Bambu Lab and
+  carries your serial number. If the H3C card says "identity check failed", nothing was sent:
+  check `serial` and `ip`. After a firmware update, `addon/vendor/bambu/printer.cer` may need
+  replacing with the newer file from Bambu Studio (`resources/cert/printer.cer`).
 
 ## Kiosk app
 
@@ -57,6 +60,8 @@ for `amd64`; add your architecture in `config.yaml` if it is different.
 
 MIT, see [LICENSE](LICENSE). `addon/vendor/` contains
 [Eclipse Paho MQTT](https://github.com/eclipse-paho/paho.mqtt.python) under its own licence
-(EPL-2.0 or EDL-1.0); its licence files are in that folder.
+(EPL-2.0 or EDL-1.0); its licence files are in that folder. `addon/vendor/bambu/printer.cer`
+holds Bambu Lab's public root certificates, copied from
+[Bambu Studio](https://github.com/bambulab/BambuStudio); it is not covered by the MIT licence.
 
 Written with AI assistance.

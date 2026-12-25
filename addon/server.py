@@ -6,7 +6,9 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -273,6 +275,123 @@ def _qidi_box_extras(st):
 
 
 # ---------------------------------------------------------------- Bambu H3C
+# The access code is only sent to a printer whose certificate comes from Bambu
+# (root certificates as shipped with Bambu Studio) and carries our serial number.
+H3C_CA = os.path.join(BASE_DIR, "vendor", "bambu", "printer.cer")
+H3C_CAM_PORT = 322
+H3C_ID_ERROR = "identity check failed: this is not your H3C, or its certificate changed"
+_h3c_cert = None  # certificate of the checked printer; the camera must show the same one
+
+
+class _H3CSocket(ssl.SSLSocket):
+    """Checks the serial number as part of the handshake, before anything is sent."""
+
+    def do_handshake(self, *args, **kwargs):
+        global _h3c_cert
+        try:
+            super().do_handshake(*args, **kwargs)
+            subject = dict(x[0] for x in (self.getpeercert() or {}).get("subject", ()))
+            serial = str(CONFIG.get("h3c", {}).get("serial") or "").strip()
+            if not serial or subject.get("commonName") != serial:
+                raise ssl.SSLCertVerificationError("wrong serial number")
+        except ssl.SSLCertVerificationError:
+            with _lock:
+                _h3c_state["error"] = H3C_ID_ERROR
+                _h3c_state["online"] = False
+            raise
+        _h3c_cert = self.getpeercert(binary_form=True)
+
+
+def _h3c_tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False  # the certificate names the serial, not the address
+    ctx.load_verify_locations(H3C_CA)
+    ctx.sslsocket_class = _H3CSocket
+    return ctx
+
+
+def _h3c_tunnel():
+    """Connect to the camera, check it is the same printer, and return a local port that
+    passes one connection through. (ffmpeg ignores its certificate options for RTSP.)"""
+    want = _h3c_cert
+    if want is None:
+        raise ConnectionError("printer not checked yet")
+    # The camera leaves out part of its certificate chain, so compare the certificate itself.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection((CONFIG["h3c"]["ip"], H3C_CAM_PORT), 8)
+    try:
+        cam = ctx.wrap_socket(raw)
+    except Exception:
+        raw.close()
+        raise
+    if cam.getpeercert(binary_form=True) != want:
+        cam.close()
+        raise ssl.SSLCertVerificationError("camera certificate differs from the printer's")
+    try:
+        listener = socket.create_server(("127.0.0.1", 0), backlog=1)
+    except Exception:
+        cam.close()
+        raise
+    listener.settimeout(10)
+    port = listener.getsockname()[1]
+    threading.Thread(target=_h3c_pump, args=(listener, cam), daemon=True).start()
+    return port
+
+
+def _h3c_pump(listener, cam):
+    # The camera redirects requests that don't name its own rtsps address.
+    asked = re.compile(rb"([A-Z_]{4,13}) rtsp://127\.0\.0\.1:%d/(\S*) RTSP/" % listener.getsockname()[1])
+    real = ("rtsps://%s:%d/" % (CONFIG["h3c"]["ip"], H3C_CAM_PORT)).encode()
+    local = None
+    try:
+        local, _ = listener.accept()
+        listener.close()
+        local.settimeout(STREAM_STALL)
+        cam.settimeout(STREAM_STALL)
+        while True:
+            ready = [cam] if cam.pending() else select.select([local, cam], [], [], STREAM_STALL)[0]
+            if not ready:
+                break
+            if cam in ready:
+                # Readable can also mean TLS housekeeping with no data in it: don't wait for more.
+                cam.settimeout(0)
+                try:
+                    data = cam.recv(65536)
+                except ssl.SSLWantReadError:
+                    data = None
+                finally:
+                    cam.settimeout(STREAM_STALL)
+                if data == b"":
+                    break
+                if data:
+                    local.sendall(data)
+            if local in ready:
+                data = local.recv(65536)
+                if not data:
+                    break
+                cam.sendall(asked.sub(lambda m: m[1] + b" " + real + m[2] + b" RTSP/", data))
+    except OSError:
+        pass
+    finally:
+        for x in (listener, local, cam):
+            if x is not None:
+                x.close()
+
+
+def _open_h3c_video(vf, quality):
+    """ffmpeg turning the camera into JPEG pictures, through a checked connection."""
+    code = str(CONFIG.get("h3c", {}).get("access_code") or "").strip()
+    url = "rtsp://bblp:%s@127.0.0.1:%d/streaming/live/1" % (
+        urllib.parse.quote(code, safe=""), _h3c_tunnel())
+    return subprocess.Popen(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+         # no "tls": ffmpeg must not follow a redirect to an unchecked secure connection
+         "-protocol_whitelist", "rtsp,rtp,tcp", "-i", url, "-an", "-vf", vf, "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", quality,
+         "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+
 def _bambu_connect():
     global _h3c_client
     h = CONFIG.get("h3c", {})
@@ -320,9 +439,13 @@ def _bambu_connect():
 
     c = mqtt.Client(client_id="show5-monitor-%d" % os.getpid(), protocol=mqtt.MQTTv311)
     c.username_pw_set("bblp", code)
-    ctx = ssl._create_unverified_context()
-    c.tls_set_context(ctx)
-    c.tls_insecure_set(True)
+    try:
+        c.tls_set_context(_h3c_tls_context())
+    except Exception as e:
+        with _lock:
+            _h3c_state["error"] = "identity check unavailable: %s" % type(e).__name__
+        return
+    c.tls_insecure_set(True)  # only skips the address check; _H3CSocket checks the serial
     c.on_connect = on_connect
     c.on_disconnect = on_disconnect
     c.on_message = on_message
@@ -356,14 +479,9 @@ def _h3c_camera_loop():
         if not code:
             time.sleep(5)
             continue
-        url = "rtsps://bblp:%s@%s:322/streaming/live/1" % (
-            urllib.parse.quote(code, safe=""), h.get("ip"))
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-               "-i", url, "-an", "-vf", "fps=8,scale=480:-2:flags=fast_bilinear",
-               "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "pipe:1"]
         p = None
         try:
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            p = _open_h3c_video("fps=8,scale=480:-2:flags=fast_bilinear", "4")
             _h3c_cam_proc = p
             buf = b""
             stdout = p.stdout
@@ -1719,12 +1837,11 @@ class Handler(BaseHTTPRequestHandler):
             if not code:
                 self._send(503, "text/plain", b"no code")
                 return
-            url = "rtsps://bblp:%s@%s:322/streaming/live/1" % (
-                urllib.parse.quote(code, safe=""), h.get("ip"))
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-                   "-i", url, "-an", "-vf", "fps=4,scale=960:-2:flags=fast_bilinear",
-                   "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            try:
+                p = _open_h3c_video("fps=4,scale=960:-2:flags=fast_bilinear", "3")
+            except Exception:
+                self._send(503, "text/plain", b"camera unavailable")
+                return
             _h3c_hi_proc = p
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
