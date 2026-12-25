@@ -1,0 +1,30 @@
+{
+  "qidi": {
+    "ip": "192.168.1.20",
+    "port": 7125,
+    "webcam": true,
+    "hostnames": [
+      "linaro-alip.local"
+    ]
+  },
+  "h3c": {
+    "ip": "192.168.1.30",
+    "serial": "YOUR-PRINTER-SERIAL",
+    "access_code": "YOUR-LAN-ACCESS-CODE"
+  },
+  "alerts": {
+    "enabled": true,
+    "ha_url": "http://192.168.1.10:8123",
+    "notify_services": [
+      "mobile_app_your_phone"
+    ],
+    "persistent": true,
+    "qidi_max_humidity": 60,
+    "h3c_low_filament": 10
+  },
+  "night": {
+    "enabled": true,
+    "start": "22:30",
+    "end": "07:00"
+  }
+}

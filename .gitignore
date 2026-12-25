@@ -1,0 +1,16 @@
+# Your own settings: addresses, serial number, access code
+config.json
+.env
+options.json
+*.jks
+*.keystore
+# Runtime data and camera pictures
+history.json
+keepdry.json
+snapshots/
+seed/
+*.jpg
+# Generated
+__pycache__/
+.pytest_cache/
+android/build/

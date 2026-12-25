@@ -1,0 +1,21 @@
+name: Printer Monitor
+version: "1.0.0"
+slug: printer_monitor
+description: Printer monitor dashboard for Echo Show 5 (QIDI Q2, Bambu H3C, cameras)
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Web dashboard
+options:
+  ha_token: ""
+  monitor_password: ""
+  allow_no_password: false
+schema:
+  ha_token: password
+  monitor_password: password?
+  allow_no_password: bool
